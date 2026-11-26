@@ -245,6 +245,12 @@ export default function DashboardPage() {
         />
       </div>
 
+      <MonthComparison
+        comparison={stats?.comparison}
+        unit={activeResource === 'POWER' ? 'kWh' : 'm³'}
+        loading={loading}
+      />
+
       <div className="px-4 md:px-2">
         <div className="space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-2">
@@ -390,6 +396,76 @@ export default function DashboardPage() {
       </div>
     </div>
   );
+}
+
+/**
+ * This month so far vs. the same days of last month. An increase in
+ * consumption is shown in red and a decrease in green, matching the IE / DE
+ * event badges under the chart.
+ */
+function MonthComparison({ comparison, unit, loading }: { comparison: any; unit: string; loading: boolean }) {
+    const fmt = (n: number) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+    const trend: "INCREASE" | "DECREASE" | "FLAT" = comparison?.trend || "FLAT";
+    const pct: number | null = comparison?.percentChange ?? null;
+    const tone = trend === "INCREASE"
+        ? { text: "text-red-600", bg: "bg-red-50 dark:bg-red-900/10", border: "border-red-100 dark:border-red-900/20", label: "Increase" }
+        : trend === "DECREASE"
+        ? { text: "text-green-600", bg: "bg-green-50 dark:bg-green-900/10", border: "border-green-100 dark:border-green-900/20", label: "Decrease" }
+        : { text: "text-zinc-500", bg: "bg-zinc-50 dark:bg-zinc-800/40", border: "border-zinc-200 dark:border-zinc-800", label: "No change" };
+    const TrendIcon = trend === "INCREASE" ? ArrowUpRight : trend === "DECREASE" ? ArrowDownRight : ArrowRight;
+
+    return (
+        <div id="month-comparison" className="px-4 md:px-2 space-y-6">
+            <div className="flex items-center gap-3 px-2">
+                <div className="w-1.5 h-6 rounded-full bg-purple-500 shadow-lg shadow-purple-500/20" />
+                <h2 className="text-xl md:text-2xl font-black uppercase tracking-tighter">Month-over-Month</h2>
+            </div>
+
+            <Card className="apple-card p-6 md:p-8 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-none shadow-sm">
+                {loading || !comparison ? (
+                    <div className="h-28 w-full bg-zinc-100 dark:bg-zinc-800 rounded-2xl animate-pulse" />
+                ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6 md:gap-8 items-center">
+                        <div className="space-y-2">
+                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.currentLabel} · 1–{comparison.dayOfMonth}</p>
+                            <h3 className="text-2xl md:text-3xl font-black text-zinc-900 dark:text-white tracking-tighter leading-none">
+                                {fmt(comparison.current)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
+                            </h3>
+                            <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">Current month to date</p>
+                        </div>
+
+                        <div className="space-y-2">
+                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.previousLabel} · 1–{comparison.dayOfMonth}</p>
+                            <h3 className="text-2xl md:text-3xl font-black text-zinc-900 dark:text-white tracking-tighter leading-none">
+                                {fmt(comparison.previousToDate)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
+                            </h3>
+                            <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
+                                Same period · full month {fmt(comparison.previousFull)} {unit}
+                            </p>
+                        </div>
+
+                        <div className={cn("rounded-2xl border p-5 flex items-center gap-4", tone.bg, tone.border)}>
+                            <div className={cn("p-3 rounded-xl bg-white/70 dark:bg-zinc-900/50", tone.text)}>
+                                <TrendIcon className="w-6 h-6" />
+                            </div>
+                            <div className="min-w-0">
+                                <p className={cn("text-3xl font-black tracking-tighter leading-none", tone.text)}>
+                                    {pct === null ? "—" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`}
+                                </p>
+                                <p className={cn("text-[10px] font-black uppercase tracking-widest mt-2", tone.text)}>
+                                    {pct === null ? "No data last month" : tone.label}
+                                </p>
+                                <p className="text-[10px] font-bold text-zinc-500 mt-1 truncate">
+                                    {comparison.delta > 0 ? "+" : ""}{fmt(comparison.delta)} {unit}
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </Card>
+        </div>
+    );
 }
 
 function ResourceBtn({ active, onClick, label, icon: Icon, color }: any) {

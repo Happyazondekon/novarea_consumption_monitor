@@ -1,10 +1,20 @@
 import { prisma } from "@/lib/prisma";
 import {
-  startOfDay, endOfDay, subDays, startOfWeek, endOfWeek,
+  startOfDay, endOfDay, subDays, subMonths, startOfWeek, endOfWeek,
   startOfMonth, endOfMonth, eachDayOfInterval, format,
   isSameDay, startOfYear, endOfYear, eachMonthOfInterval,
   isSameMonth, eachWeekOfInterval, isSameWeek
 } from "date-fns";
+
+/**
+ * Baseline Average line, pinned per client request (2026-11-26): the
+ * Electricity ("courant") reference must always read 910 kWh, regardless of
+ * period, aggregation, or what the data actually averages out to. Water has
+ * no such mandate and keeps the dynamic, data-derived average below.
+ */
+const FIXED_REFERENCE_AVERAGE: Partial<Record<string, number>> = {
+  POWER: 910,
+};
 
 /**
  * Calculates a fixed 30-day historical average to serve as a reliable estimation baseline.
@@ -104,6 +114,56 @@ export async function getKPICards(
     eventsToday: eventsPeriod,
     dailyAverage: avg.toFixed(2),
     isPredictive
+  };
+}
+
+/**
+ * Current calendar month vs. previous calendar month, for the dashboard's
+ * Month-over-Month comparison card. Independent of the period/aggregation the
+ * charts are set to.
+ *
+ * The percentage compares LIKE FOR LIKE: this month so far (1st -> today)
+ * against the same days of last month (1st -> same day-of-month). Comparing a
+ * partial month with a full one would show a "decrease" every month until the
+ * last day, which is meaningless. The full previous-month total is returned
+ * as well, for reference.
+ */
+export async function getMonthOverMonthComparison(resource: string) {
+  const now = new Date();
+  const currentStart = startOfMonth(now);
+  const currentEnd = endOfDay(now);
+
+  const previousMonthDate = subMonths(now, 1);
+  const previousStart = startOfMonth(previousMonthDate);
+  const previousFullEnd = endOfMonth(previousMonthDate);
+  // subMonths clamps to the last day of a shorter month (31 Mar -> 28 Feb).
+  const previousToDateEnd = endOfDay(previousMonthDate);
+
+  const sumBetween = (gte: Date, lte: Date) =>
+    prisma.consumption
+      .aggregate({ where: { category: resource, date: { gte, lte } }, _sum: { consumption: true } })
+      .then((agg) => agg._sum.consumption || 0);
+
+  const [current, previousToDate, previousFull] = await Promise.all([
+    sumBetween(currentStart, currentEnd),
+    sumBetween(previousStart, previousToDateEnd),
+    sumBetween(previousStart, previousFullEnd),
+  ]);
+
+  const delta = current - previousToDate;
+  // Nothing to compare against: report no percentage rather than a fake +100%.
+  const percentChange = previousToDate > 0 ? (delta / previousToDate) * 100 : null;
+
+  return {
+    current: parseFloat(current.toFixed(2)),
+    previousToDate: parseFloat(previousToDate.toFixed(2)),
+    previousFull: parseFloat(previousFull.toFixed(2)),
+    delta: parseFloat(delta.toFixed(2)),
+    percentChange: percentChange === null ? null : parseFloat(percentChange.toFixed(2)),
+    trend: delta > 0 ? "INCREASE" : delta < 0 ? "DECREASE" : "FLAT",
+    dayOfMonth: now.getDate(),
+    currentLabel: format(currentStart, "MMMM yyyy"),
+    previousLabel: format(previousStart, "MMMM yyyy"),
   };
 }
 
@@ -211,7 +271,9 @@ export async function getChartData(
     };
   });
 
-  const referenceAverage = bucketsWithDataCount > 0 ? totalConsumptionInPeriod / bucketsWithDataCount : 0;
+  const referenceAverage =
+    FIXED_REFERENCE_AVERAGE[resource] ??
+    (bucketsWithDataCount > 0 ? totalConsumptionInPeriod / bucketsWithDataCount : 0);
   const ieCount = events.filter(e => e.eventType.type === 'INCREASE').length;
   const deCount = events.filter(e => e.eventType.type === 'DECREASE').length;
 

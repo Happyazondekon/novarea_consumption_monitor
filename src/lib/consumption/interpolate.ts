@@ -14,13 +14,18 @@ import type { Prisma } from "@prisma/client";
  * morning 238 395.76 meant 107.91 kWh that appeared in no total at all, so a
  * monthly report never reconciled with the physical meter.
  *
- * GAPS: WEIGHTED BY DAY TYPE
+ * GAPS: WEIGHTED BY DAY TYPE, EXCEPT WEEKENDS
  * --------------------------------------------------------------------------
  * When days are missing (quota outage, weekend without a round), the measured
  * delta is spread across the missing days in proportion to what that weekday
- * historically consumes, instead of being divided equally. A Sunday with the
- * plant idle no longer receives the same share as a working Tuesday. The shares
- * always add back up to the measured delta exactly - nothing is invented.
+ * historically consumes, instead of being divided equally. A working Tuesday
+ * no longer receives the same share as an idle weekday. The shares always add
+ * back up to the measured delta exactly - nothing is invented.
+ *
+ * Saturday and Sunday are the one exception: nobody is on site over the
+ * weekend to take a reading, so there is no basis to credit one of the two
+ * days more than the other - whatever they jointly used is split exactly in
+ * half between them, per client request (2026-11-26).
  *
  * The function is idempotent: it deletes and rewrites the whole category, so it
  * is safe to call after any insert, edit or delete of a reading.
@@ -272,8 +277,26 @@ export async function recalculateCategoryConsumption(category: string) {
       : 0;
     const remainder = Math.max(0, segment.total - measuredOnFirstDay);
 
+    // Saturday and Sunday get the SAME weight within this gap, so `distribute`
+    // splits what they jointly used exactly in half between them: nobody is on
+    // site over the weekend to take a reading, so there is no basis to credit
+    // one of the two days more than the other. The shared weight is still the
+    // historical weekend average (not a flat 1), so a weekend mixed into a
+    // longer gap with working weekdays stays on the same kWh/m3 scale as them.
+    const weekendDayIndexes = gapDayIndexes.filter((dayIndex, position) => {
+      const weekday = weekdayOf(dayIndex);
+      return position !== 0 && (weekday === 0 || weekday === 6);
+    });
+    const weekendWeight =
+      weekendDayIndexes.length > 0
+        ? weekendDayIndexes.reduce((sum, dayIndex) => sum + weightFor(dayIndex), 0) / weekendDayIndexes.length
+        : 0;
+
     const weights = gapDayIndexes.map((dayIndex, position) => {
-      if (position !== 0) return weightFor(dayIndex);
+      if (position !== 0) {
+        const weekday = weekdayOf(dayIndex);
+        return weekday === 0 || weekday === 6 ? weekendWeight : weightFor(dayIndex);
+      }
       // Day A: only its night is unknown when we measured its daytime;
       // otherwise the whole day is unknown and it gets a full day's weight.
       return hasIntraDayMeasure ? nightFraction * weightFor(dayIndex) : weightFor(dayIndex);
