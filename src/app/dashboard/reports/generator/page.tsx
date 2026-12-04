@@ -99,6 +99,8 @@ export default function ReportGeneratorPage() {
         const timestamp = format(new Date(), 'dd/MM/yyyy HH:mm');
         const hasInterpolated = reportData.readings.some((r: any) => r.source === 'INTERPOLATED');
         const periodLabel = reportData.periodInfo.label;
+        const targetSummary = reportData.targetSummary;
+        const dailyTarget: number = targetSummary?.dailyTarget || 0;
 
         const doc = new jsPDF('p', 'mm', 'a4');
         const pageWidth = doc.internal.pageSize.getWidth();
@@ -165,6 +167,14 @@ export default function ReportGeneratorPage() {
             doc.setTextColor(31, 41, 55);
             doc.text(`Period Average: ${reportData.referenceAverage.toFixed(2)} ${resource === 'POWER' ? 'kWh' : 'm³'}`, margin, currentY);
             currentY += 8;
+            if (targetSummary?.dailyTarget > 0) {
+                doc.text(`Daily Target: ${targetSummary.dailyTarget} ${resource === 'POWER' ? 'kWh' : 'm³'}/day`, margin, currentY);
+                currentY += 8;
+                doc.setTextColor(239, 68, 68);
+                doc.text(`Days over target: ${targetSummary.daysOverTarget} / ${targetSummary.daysWithData}`, margin, currentY);
+                doc.setTextColor(31, 41, 55);
+                currentY += 8;
+            }
             doc.text(`Summary: ${reportData.eventSummary.ie} Increase Events | ${reportData.eventSummary.de} Decrease Events`, margin, currentY);
             currentY += 15;
         }
@@ -184,22 +194,33 @@ export default function ReportGeneratorPage() {
 
             autoTable(doc, {
                 startY: currentY,
-                head: [['Date', 'Prev Index', 'Curr Index', `Consumed (${resource === 'POWER' ? 'kWh' : 'm³'})`]],
+                head: [['Date', 'Prev Index', 'Curr Index', `Consumed (${resource === 'POWER' ? 'kWh' : 'm³'})`, 'Target', 'Status']],
                 body: reportData.readings.map((r: any) => [
-                    format(new Date(r.date), 'dd/MM/yyyy HH:mm'),
+                    format(new Date(r.date), 'dd/MM/yyyy'),
                     r.previousValue ? r.previousValue.toFixed(2) : '-',
                     r.currentValue ? r.currentValue.toFixed(2) : '-',
-                    `${r.consumption.toFixed(2)}${r.source === 'INTERPOLATED' ? '*' : ''}`
+                    `${r.consumption.toFixed(2)}${r.source === 'INTERPOLATED' ? '*' : ''}`,
+                    dailyTarget > 0 ? dailyTarget.toFixed(2) : '-',
+                    dailyTarget > 0 ? (r.consumption > dailyTarget ? 'OVER' : 'OK') : '-'
                 ]),
                 theme: 'striped',
                 headStyles: { fillColor: [229, 231, 235], textColor: [31, 41, 55], fontStyle: 'bold' },
-                styles: { fontSize: 8 }
+                styles: { fontSize: 8 },
+                // Days over the daily target in red, as on the dashboard.
+                didParseCell: (cell: any) => {
+                    if (cell.section !== 'body') return;
+                    const row = reportData.readings[cell.row.index];
+                    if (dailyTarget > 0 && row && row.consumption > dailyTarget) {
+                        cell.cell.styles.textColor = [220, 38, 38];
+                        cell.cell.styles.fontStyle = 'bold';
+                    }
+                }
             });
 
             const finalY = (doc as any).lastAutoTable.finalY;
             doc.setFontSize(7);
             doc.setTextColor(150);
-            doc.text("* Value estimated by linear interpolation (no reading captured this day).", margin, finalY + 5);
+            doc.text("* Value estimated by linear interpolation (no reading captured this day). Rows in red are over the daily target.", margin, finalY + 5);
             currentY = finalY + 15;
         }
 
@@ -436,12 +457,24 @@ export default function ReportGeneratorPage() {
                                                     );
                                                 }}
                                             />
-                                            <Bar dataKey="consumption" fill={resource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER} radius={[4, 4, 0, 0]} barSize={aggregation === 'MONTH' ? 40 : 15}>
+                                            <Line
+                                                dataKey="target"
+                                                type="linear"
+                                                stroke={INDUSTRIAL_COLORS.TARGET_LINE}
+                                                strokeWidth={1.5}
+                                                strokeDasharray="6 4"
+                                                dot={aggregation === 'DAY' ? false : { r: 3, fill: INDUSTRIAL_COLORS.TARGET_LINE, strokeWidth: 0 }}
+                                                activeDot={false}
+                                                isAnimationActive={false}
+                                                legendType="none"
+                                            />
+                                            <Bar dataKey="consumption" fill={resource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER} radius={[4, 4, 0, 0]} barSize={aggregation === 'MONTH' ? 40 : 15} isAnimationActive={false}>
                                                 <LabelList
                                                     dataKey="consumption"
                                                     content={(props: any) => {
-                                                        const { x, y, width, value } = props;
+                                                        const { x, y, width, value, index } = props;
                                                         if (value === undefined || value === null || value <= 0) return null;
+                                                        const isOver = Boolean(reportData.chartData?.[index]?.overTarget);
                                                         let formatted: string;
                                                         if (value >= 1000) {
                                                             formatted = Math.round(value).toString();
@@ -463,10 +496,10 @@ export default function ReportGeneratorPage() {
                                                             <text
                                                                 x={x + (width || 15) / 2}
                                                                 y={y - 5}
-                                                                fill={isDark ? "#e4e4e7" : "#3f3f46"}
+                                                                fill={isOver ? INDUSTRIAL_COLORS.OVER_TARGET : (isDark ? "#e4e4e7" : "#3f3f46")}
                                                                 textAnchor="middle"
                                                                 fontSize={fontSize}
-                                                                fontWeight={800}
+                                                                fontWeight={isOver ? 900 : 800}
                                                                 className="select-none"
                                                             >
                                                                 {formatted}
@@ -475,11 +508,23 @@ export default function ReportGeneratorPage() {
                                                     }}
                                                 />
                                                 { (reportData.chartData || []).map((entry: any, index: number) => (
-                                                    <Cell key={`cell-${index}`} fillOpacity={entry.source === 'INTERPOLATED' ? 0.4 : 1} stroke={entry.source === 'INTERPOLATED' ? (resource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER) : 'none'} strokeDasharray={entry.source === 'INTERPOLATED' ? "4 4" : "0"} />
+                                                    <Cell key={`cell-${index}`} fill={entry.overTarget ? INDUSTRIAL_COLORS.OVER_TARGET : (resource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER)} fillOpacity={entry.source === 'INTERPOLATED' ? 0.4 : 1} stroke={entry.source === 'INTERPOLATED' ? (entry.overTarget ? INDUSTRIAL_COLORS.OVER_TARGET : (resource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER)) : 'none'} strokeDasharray={entry.source === 'INTERPOLATED' ? "4 4" : "0"} />
                                                 ))}
                                             </Bar>
                                         </ComposedChart>
                                     </ResponsiveContainer>
+                                    {reportData.targetSummary?.dailyTarget > 0 && (
+                                        <div className="flex flex-wrap items-center gap-6 mt-4 px-2">
+                                            <div className="flex items-center gap-2">
+                                                <span className="w-6 border-t-2 border-dashed" style={{ borderColor: INDUSTRIAL_COLORS.TARGET_LINE }} />
+                                                <span className="text-[9px] font-black uppercase tracking-widest text-zinc-500">Target {reportData.targetSummary.dailyTarget} {resource === 'POWER' ? 'kWh' : 'm³'}/day</span>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <span className="w-3 h-3 rounded-sm" style={{ backgroundColor: INDUSTRIAL_COLORS.OVER_TARGET }} />
+                                                <span className="text-[9px] font-black uppercase tracking-widest text-red-600">{reportData.targetSummary.daysOverTarget} / {reportData.targetSummary.daysWithData} days over target</span>
+                                            </div>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         )}
@@ -538,7 +583,9 @@ const CustomTooltip = ({ active, payload, label, theme }: any) => {
           <p className="text-[10px] font-black uppercase tracking-widest mb-2 text-zinc-400">{label}</p>
           <div className="space-y-1 text-left">
             <span className="text-[10px] font-bold text-zinc-500 uppercase">Usage: </span>
-            <span className={cn("text-xs font-black", theme.isDark ? "text-white" : "text-zinc-900")}>{payload[0].value.toFixed(2)}{data.source === 'INTERPOLATED' ? '*' : ''}</span>
+            <span className={cn("text-xs font-black", data.overTarget ? "text-red-500" : theme.isDark ? "text-white" : "text-zinc-900")}>{Number(data.consumption || 0).toFixed(2)}{data.source === 'INTERPOLATED' ? '*' : ''}</span>
+            {data.target != null && <p className="text-[9px] font-bold text-zinc-500 uppercase">Target: {Number(data.target).toFixed(2)}</p>}
+            {data.overTarget && <p className="text-[9px] font-black text-red-500 uppercase">Over target</p>}
           </div>
         </div>
       );

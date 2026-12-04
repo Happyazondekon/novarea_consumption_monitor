@@ -60,6 +60,12 @@ export async function GET(req: Request) {
     mainSheet.getRow(mainSheet.rowCount).font = { bold: true };
     mainSheet.addRow(["Total Consumption", totalConsumed.toFixed(2), resource === 'POWER' ? 'kWh' : 'm³']);
     mainSheet.addRow(["Average (Aggregated)", data.referenceAverage.toFixed(2), resource === 'POWER' ? 'kWh' : 'm³']);
+    const { dailyTarget, daysOverTarget, daysWithData } = data.targetSummary;
+    if (dailyTarget > 0) {
+        mainSheet.addRow(["Daily Target", dailyTarget.toFixed(2), resource === 'POWER' ? 'kWh/day' : 'm³/day']);
+        const overRow = mainSheet.addRow(["Days Over Target", `${daysOverTarget} / ${daysWithData}`, "days"]);
+        if (daysOverTarget > 0) overRow.font = { bold: true, color: { argb: 'FFDC2626' } };
+    }
     mainSheet.addRow(["Increase Events", data.eventSummary.ie, "IE"]);
     mainSheet.addRow(["Decrease Events", data.eventSummary.de, "DE"]);
 
@@ -71,24 +77,35 @@ export async function GET(req: Request) {
             { header: 'Prev Index', key: 'prev', width: 15 },
             { header: 'Curr Index', key: 'curr', width: 15 },
             { header: `Consumed (${resource === 'POWER' ? 'KWH' : 'M³'})`, key: 'cons', width: 15 },
-            { header: 'Source', key: 'source', width: 15 }
+            { header: 'Source', key: 'source', width: 15 },
+            { header: 'Daily Target', key: 'target', width: 14 },
+            { header: 'Status', key: 'status', width: 12 }
         ];
         consSheet.getRow(1).font = { bold: true };
         consSheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE5E7EB' } };
 
         data.readings.forEach((r: any) => {
             const isInterpolated = r.source === 'INTERPOLATED';
-            consSheet.addRow({
-                date: format(new Date(r.date), 'dd/MM/yyyy HH:mm'),
+            const isOver = dailyTarget > 0 && r.consumption > dailyTarget;
+            const row = consSheet.addRow({
+                date: format(new Date(r.date), 'dd/MM/yyyy'),
                 prev: r.previousValue ? r.previousValue.toFixed(2) : '-',
                 curr: r.currentValue ? r.currentValue.toFixed(2) : '-',
                 cons: `${r.consumption.toFixed(2)}${isInterpolated ? '*' : ''}`,
-                source: r.source === 'INTERPOLATED' ? 'Interpolated' : 'Measured'
+                source: r.source === 'INTERPOLATED' ? 'Interpolated' : 'Measured',
+                target: dailyTarget > 0 ? dailyTarget.toFixed(2) : '-',
+                status: dailyTarget > 0 ? (isOver ? 'OVER' : 'OK') : '-'
             });
+            // Days over the daily target in red, as on the dashboard.
+            if (isOver) {
+                row.font = { bold: true, color: { argb: 'FFDC2626' } };
+                row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+            }
         });
 
         consSheet.addRow([]);
         consSheet.addRow(["* Value estimated by linear interpolation (no reading captured this day)."]);
+        if (dailyTarget > 0) consSheet.addRow(["Rows in red are over the daily target."]);
     }
 
     // 4. Optional Event Log (Updated with Date Column)

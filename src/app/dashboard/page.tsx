@@ -245,11 +245,7 @@ export default function DashboardPage() {
         />
       </div>
 
-      <MonthComparison
-        comparison={stats?.comparison}
-        unit={activeResource === 'POWER' ? 'kWh' : 'm³'}
-        loading={loading}
-      />
+      <MonthComparison resource={activeResource} />
 
       <div className="px-4 md:px-2">
         <div className="space-y-6">
@@ -284,7 +280,7 @@ export default function DashboardPage() {
                                         tick={{ fontSize: 9, fontWeight: 900, fill: axisColor }}
                                         domain={[0, (dataMax: number) => Math.ceil((dataMax || 10) * 1.15)]}
                                     />
-                                    <Tooltip content={<CustomTooltip theme={{ isDark }} />} />
+                                    <Tooltip content={<CustomTooltip theme={{ isDark }} unit={activeResource === 'POWER' ? 'kWh' : 'm³'} />} />
                                     <ReferenceLine
                                         y={stats?.referenceAverage || 0}
                                         stroke={INDUSTRIAL_COLORS.REFERENCE_LINE}
@@ -325,12 +321,24 @@ export default function DashboardPage() {
                                             );
                                         }}
                                     />
+                                    <Line
+                                        dataKey="target"
+                                        type="linear"
+                                        stroke={INDUSTRIAL_COLORS.TARGET_LINE}
+                                        strokeWidth={1.5}
+                                        strokeDasharray="6 4"
+                                        dot={activeAggregation === 'DAY' ? false : { r: 3, fill: INDUSTRIAL_COLORS.TARGET_LINE, strokeWidth: 0 }}
+                                        activeDot={false}
+                                        isAnimationActive={false}
+                                        legendType="none"
+                                    />
                                     <Bar dataKey="consumption" radius={[6, 6, 0, 0]} barSize={activeAggregation === 'MONTH' ? 40 : activeAggregation === 'WEEK' ? 25 : 14}>
                                         <LabelList
                                             dataKey="consumption"
                                             content={(props: any) => {
-                                                const { x, y, width, value } = props;
+                                                const { x, y, width, value, index } = props;
                                                 if (value === undefined || value === null || value <= 0) return null;
+                                                const isOver = Boolean(stats?.chartData?.[index]?.overTarget);
                                                 let formatted: string;
                                                 if (value >= 1000) {
                                                     formatted = Math.round(value).toString();
@@ -352,10 +360,10 @@ export default function DashboardPage() {
                                                     <text
                                                         x={x + (width || 14) / 2}
                                                         y={y - 5}
-                                                        fill={isDark ? "#e4e4e7" : "#3f3f46"}
+                                                        fill={isOver ? INDUSTRIAL_COLORS.OVER_TARGET : (isDark ? "#e4e4e7" : "#3f3f46")}
                                                         textAnchor="middle"
                                                         fontSize={fontSize}
-                                                        fontWeight={800}
+                                                        fontWeight={isOver ? 900 : 800}
                                                         className="select-none"
                                                     >
                                                         {formatted}
@@ -366,9 +374,9 @@ export default function DashboardPage() {
                                         { (stats?.chartData || []).map((entry: any, index: number) => (
                                             <Cell
                                                 key={`cell-${index}`}
-                                                fill={activeResource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER}
-                                                fillOpacity={entry.source === 'INTERPOLATED' ? 0.4 : (entry.consumption >= stats?.referenceAverage ? 1 : 0.7)}
-                                                stroke={entry.source === 'INTERPOLATED' ? (activeResource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER) : 'none'}
+                                                fill={entry.overTarget ? INDUSTRIAL_COLORS.OVER_TARGET : (activeResource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER)}
+                                                fillOpacity={entry.source === 'INTERPOLATED' ? 0.4 : (entry.overTarget || entry.consumption >= stats?.referenceAverage ? 1 : 0.7)}
+                                                stroke={entry.source === 'INTERPOLATED' ? (entry.overTarget ? INDUSTRIAL_COLORS.OVER_TARGET : (activeResource === 'POWER' ? INDUSTRIAL_COLORS.POWER : INDUSTRIAL_COLORS.WATER)) : 'none'}
                                                 strokeDasharray={entry.source === 'INTERPOLATED' ? "4 4" : "0"}
                                             />
                                         ))}
@@ -378,6 +386,12 @@ export default function DashboardPage() {
                         </div>
 
                         <div className="mt-10 pt-8 border-t border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-6">
+                             <TargetLegend
+                                dailyTarget={stats?.targetSummary?.dailyTarget}
+                                daysOver={stats?.targetSummary?.daysOverTarget}
+                                daysWithData={stats?.targetSummary?.daysWithData}
+                                unit={activeResource === 'POWER' ? 'kWh' : 'm³'}
+                             />
                              <div className="flex items-center gap-6">
                                 <div className="flex items-center gap-3 bg-red-50 dark:bg-red-900/10 px-4 py-2 rounded-xl border border-red-100 dark:border-red-900/20">
                                     <TrendingUp size={16} className="text-red-500" />
@@ -398,13 +412,44 @@ export default function DashboardPage() {
   );
 }
 
+/** "YYYY-MM" for a Date, in the browser's local calendar. */
+function toMonthValue(d: Date): string {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
 /**
- * This month so far vs. the same days of last month. An increase in
- * consumption is shown in red and a decrease in green, matching the IE / DE
- * event badges under the chart.
+ * Compares two months chosen by the user (default: this month vs the previous
+ * one). When one of them is the month in progress, both are cut at today's
+ * day-of-month so the comparison stays like for like. An increase is shown in
+ * red and a decrease in green, matching the IE / DE badges under the chart.
  */
-function MonthComparison({ comparison, unit, loading }: { comparison: any; unit: string; loading: boolean }) {
+function MonthComparison({ resource }: { resource: "POWER" | "WATER" }) {
+    const now = new Date();
+    const currentMonth = toMonthValue(now);
+    const previousMonth = toMonthValue(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+
+    const [monthA, setMonthA] = useState(currentMonth);
+    const [monthB, setMonthB] = useState(previousMonth);
+    const [comparison, setComparison] = useState<any>(null);
+    const [loading, setLoading] = useState(true);
+
+    const unit = resource === 'POWER' ? 'kWh' : 'm³';
+    const isDefault = monthA === currentMonth && monthB === previousMonth;
+
+    useEffect(() => {
+        if (!monthA || !monthB) return;
+        let cancelled = false;
+        setLoading(true);
+        fetch(`/api/dashboard/comparison?resource=${resource}&a=${monthA}&b=${monthB}`)
+            .then((res) => (res.ok ? res.json() : null))
+            .then((data) => { if (!cancelled) setComparison(data); })
+            .catch(() => { if (!cancelled) setComparison(null); })
+            .finally(() => { if (!cancelled) setLoading(false); });
+        return () => { cancelled = true; };
+    }, [resource, monthA, monthB]);
+
     const fmt = (n: number) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const range = (c: any) => (c?.cutoffDay ? ` · 1–${c.cutoffDay}` : ' · full month');
 
     const trend: "INCREASE" | "DECREASE" | "FLAT" = comparison?.trend || "FLAT";
     const pct: number | null = comparison?.percentChange ?? null;
@@ -415,11 +460,36 @@ function MonthComparison({ comparison, unit, loading }: { comparison: any; unit:
         : { text: "text-zinc-500", bg: "bg-zinc-50 dark:bg-zinc-800/40", border: "border-zinc-200 dark:border-zinc-800", label: "No change" };
     const TrendIcon = trend === "INCREASE" ? ArrowUpRight : trend === "DECREASE" ? ArrowDownRight : ArrowRight;
 
+    const monthInput = "bg-transparent border-none outline-none text-[10px] font-black uppercase text-zinc-900 dark:text-white";
+
     return (
         <div id="month-comparison" className="px-4 md:px-2 space-y-6">
-            <div className="flex items-center gap-3 px-2">
-                <div className="w-1.5 h-6 rounded-full bg-purple-500 shadow-lg shadow-purple-500/20" />
-                <h2 className="text-xl md:text-2xl font-black uppercase tracking-tighter">Month-over-Month</h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-2">
+                <div className="flex items-center gap-3">
+                    <div className="w-1.5 h-6 rounded-full bg-purple-500 shadow-lg shadow-purple-500/20" />
+                    <h2 className="text-xl md:text-2xl font-black uppercase tracking-tighter">Month Comparison</h2>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-2 bg-white dark:bg-zinc-900 p-2 rounded-2xl border border-zinc-200 dark:border-zinc-800">
+                        <div className="flex flex-col px-2">
+                            <span className="text-[7px] font-black text-zinc-400 uppercase">Month</span>
+                            <input type="month" value={monthA} max={currentMonth} onChange={(e) => e.target.value && setMonthA(e.target.value)} className={monthInput} />
+                        </div>
+                        <span className="text-[9px] font-black text-zinc-400 uppercase">vs</span>
+                        <div className="flex flex-col px-2">
+                            <span className="text-[7px] font-black text-zinc-400 uppercase">Compared to</span>
+                            <input type="month" value={monthB} max={currentMonth} onChange={(e) => e.target.value && setMonthB(e.target.value)} className={monthInput} />
+                        </div>
+                    </div>
+                    {!isDefault && (
+                        <button
+                            onClick={() => { setMonthA(currentMonth); setMonthB(previousMonth); }}
+                            className="px-4 py-2 rounded-xl text-[9px] font-black uppercase tracking-widest text-zinc-400 hover:text-blue-600 transition-all"
+                        >
+                            Reset
+                        </button>
+                    )}
+                </div>
             </div>
 
             <Card className="apple-card p-6 md:p-8 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-none shadow-sm">
@@ -428,20 +498,22 @@ function MonthComparison({ comparison, unit, loading }: { comparison: any; unit:
                 ) : (
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 md:gap-8 items-center">
                         <div className="space-y-2">
-                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.currentLabel} · 1–{comparison.dayOfMonth}</p>
+                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.labelA}{range(comparison)}</p>
                             <h3 className="text-2xl md:text-3xl font-black text-zinc-900 dark:text-white tracking-tighter leading-none">
-                                {fmt(comparison.current)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
+                                {fmt(comparison.valueA)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
                             </h3>
-                            <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">Current month to date</p>
+                            <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
+                                {comparison.cutoffDay ? `Full month ${fmt(comparison.fullA)} ${unit}` : 'Selected month'}
+                            </p>
                         </div>
 
                         <div className="space-y-2">
-                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.previousLabel} · 1–{comparison.dayOfMonth}</p>
+                            <p className="text-[9px] font-black text-zinc-400 uppercase tracking-[0.2em]">{comparison.labelB}{range(comparison)}</p>
                             <h3 className="text-2xl md:text-3xl font-black text-zinc-900 dark:text-white tracking-tighter leading-none">
-                                {fmt(comparison.previousToDate)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
+                                {fmt(comparison.valueB)} <span className="text-xs md:text-sm text-zinc-400 ml-1 font-bold">{unit}</span>
                             </h3>
                             <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-400">
-                                Same period · full month {fmt(comparison.previousFull)} {unit}
+                                {comparison.cutoffDay ? `Full month ${fmt(comparison.fullB)} ${unit}` : 'Compared month'}
                             </p>
                         </div>
 
@@ -454,7 +526,7 @@ function MonthComparison({ comparison, unit, loading }: { comparison: any; unit:
                                     {pct === null ? "—" : `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`}
                                 </p>
                                 <p className={cn("text-[10px] font-black uppercase tracking-widest mt-2", tone.text)}>
-                                    {pct === null ? "No data last month" : tone.label}
+                                    {pct === null ? "No data to compare" : tone.label}
                                 </p>
                                 <p className="text-[10px] font-bold text-zinc-500 mt-1 truncate">
                                     {comparison.delta > 0 ? "+" : ""}{fmt(comparison.delta)} {unit}
@@ -464,6 +536,24 @@ function MonthComparison({ comparison, unit, loading }: { comparison: any; unit:
                     </div>
                 )}
             </Card>
+        </div>
+    );
+}
+
+function TargetLegend({ dailyTarget, daysOver, daysWithData, unit }: { dailyTarget?: number; daysOver?: number; daysWithData?: number; unit: string }) {
+    if (!dailyTarget) return null;
+    return (
+        <div className="flex flex-wrap items-center gap-4">
+            <div className="flex items-center gap-2">
+                <span className="w-6 border-t-2 border-dashed" style={{ borderColor: INDUSTRIAL_COLORS.TARGET_LINE }} />
+                <span className="text-[10px] font-black uppercase tracking-widest text-zinc-500">Target {dailyTarget} {unit}/day</span>
+            </div>
+            <div className="flex items-center gap-2">
+                <span className="w-3 h-3 rounded-sm" style={{ backgroundColor: INDUSTRIAL_COLORS.OVER_TARGET }} />
+                <span className="text-[10px] font-black uppercase tracking-widest text-red-600">
+                    {daysOver ?? 0} / {daysWithData ?? 0} days over target
+                </span>
+            </div>
         </div>
     );
 }
@@ -501,17 +591,29 @@ function KPICard({ title, value, unit, sub, icon: Icon, color, loading, isPredic
     );
 }
 
-const CustomTooltip = ({ active, payload, label, theme }: any) => {
+const CustomTooltip = ({ active, payload, label, theme, unit }: any) => {
     if (active && payload && payload.length) {
       const data = payload[0].payload;
+      const usage = Number(data.consumption || 0);
       return (
         <div className={cn("backdrop-blur-xl border p-4 rounded-[1.5rem] shadow-2xl transition-all duration-300", theme.isDark ? "bg-zinc-900/90 border-white/10" : "bg-white/90 border-zinc-200")}>
           <p className="text-[10px] font-black uppercase tracking-widest mb-3 text-zinc-400 border-b border-zinc-100 dark:border-white/5 pb-2">{label}</p>
           <div className="space-y-3 text-left">
             <div className="flex items-center justify-between gap-8">
                 <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">Usage</span>
-                <span className={cn("text-sm font-black", theme.isDark ? "text-white" : "text-zinc-900")}>{payload[0].value.toFixed(2)}{data.source === 'INTERPOLATED' ? '*' : ''}</span>
+                <span className={cn("text-sm font-black", data.overTarget ? "text-red-500" : theme.isDark ? "text-white" : "text-zinc-900")}>{usage.toFixed(2)}{data.source === 'INTERPOLATED' ? '*' : ''}</span>
             </div>
+            {data.target != null && (
+                <div className="flex items-center justify-between gap-8">
+                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-widest">Target</span>
+                    <span className="text-sm font-black text-zinc-500">{Number(data.target).toFixed(2)} {unit}</span>
+                </div>
+            )}
+            {data.overTarget && (
+                <p className="text-[9px] font-black text-red-500 uppercase tracking-widest">
+                    Over target by {(usage - data.target).toFixed(2)} {unit}
+                </p>
+            )}
             {data.source === 'INTERPOLATED' && data.gapStart && data.gapEnd && (
                 <div className="bg-blue-500/10 p-2 rounded-lg border border-blue-500/20">
                     <p className="text-[8px] font-black text-blue-500 uppercase flex items-center gap-1.5"><Sparkles size={8}/> Estimated Value</p>

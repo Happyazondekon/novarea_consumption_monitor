@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
-import { getKPICards, getChartData, getMonthOverMonthComparison } from "@/lib/queries/consumption";
+import { getKPICards, getChartData } from "@/lib/queries/consumption";
 
 export const dynamic = "force-dynamic";
 
@@ -28,16 +28,14 @@ export async function GET(req: Request) {
     console.log(`[STATS_API] Fetching ${resource} for ${period} (Agg: ${aggregation})...`);
 
     // Sync KPICards metrics with charts
-    const [kpis, charts, comparison] = await Promise.all([
+    const [kpis, charts] = await Promise.all([
         getKPICards(resource, targetDate, period, customStart, customEnd),
-        getChartData(resource, period, targetDate, customStart, customEnd, aggregation),
-        getMonthOverMonthComparison(resource)
+        getChartData(resource, period, targetDate, customStart, customEnd, aggregation)
     ]);
 
     return NextResponse.json({
       ...kpis,
       ...charts,
-      comparison,
       dailyAverage: charts.referenceAverage.toFixed(2)
     });
   } catch (error: any) {

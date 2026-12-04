@@ -3,18 +3,10 @@ import {
   startOfDay, endOfDay, subDays, subMonths, startOfWeek, endOfWeek,
   startOfMonth, endOfMonth, eachDayOfInterval, format,
   isSameDay, startOfYear, endOfYear, eachMonthOfInterval,
-  isSameMonth, eachWeekOfInterval, isSameWeek
+  isSameMonth, eachWeekOfInterval, isSameWeek, min as minDate, max as maxDate,
+  getDaysInMonth
 } from "date-fns";
-
-/**
- * Baseline Average line, pinned per client request (2026-11-26): the
- * Electricity ("courant") reference must always read 910 kWh, regardless of
- * period, aggregation, or what the data actually averages out to. Water has
- * no such mandate and keeps the dynamic, data-derived average below.
- */
-const FIXED_REFERENCE_AVERAGE: Partial<Record<string, number>> = {
-  POWER: 910,
-};
+import { dailyTargetFor } from "@/lib/consumption/targets";
 
 /**
  * Calculates a fixed 30-day historical average to serve as a reliable estimation baseline.
@@ -117,53 +109,71 @@ export async function getKPICards(
   };
 }
 
-/**
- * Current calendar month vs. previous calendar month, for the dashboard's
- * Month-over-Month comparison card. Independent of the period/aggregation the
- * charts are set to.
- *
- * The percentage compares LIKE FOR LIKE: this month so far (1st -> today)
- * against the same days of last month (1st -> same day-of-month). Comparing a
- * partial month with a full one would show a "decrease" every month until the
- * last day, which is meaningless. The full previous-month total is returned
- * as well, for reference.
- */
-export async function getMonthOverMonthComparison(resource: string) {
-  const now = new Date();
-  const currentStart = startOfMonth(now);
-  const currentEnd = endOfDay(now);
+/** "YYYY-MM" -> first day of that month (server-local), or null if malformed. */
+export function parseMonthParam(value: string | null | undefined): Date | null {
+  if (!value || !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return null;
+  const [year, month] = value.split("-").map(Number);
+  return new Date(year, month - 1, 1);
+}
 
-  const previousMonthDate = subMonths(now, 1);
-  const previousStart = startOfMonth(previousMonthDate);
-  const previousFullEnd = endOfMonth(previousMonthDate);
-  // subMonths clamps to the last day of a shorter month (31 Mar -> 28 Feb).
-  const previousToDateEnd = endOfDay(previousMonthDate);
+/**
+ * Compares two calendar months for the dashboard's Month comparison card.
+ * By default: this month vs. the previous one, but the user can pick any two.
+ *
+ * Like-for-like rule: when either month is the one in progress, BOTH are cut
+ * at today's day-of-month (1st -> 26th vs 1st -> 26th). Comparing a partial
+ * month with a full one would always look like a "decrease" until month end.
+ * Two finished months are compared in full. Full totals are returned too.
+ */
+export async function getMonthOverMonthComparison(
+  resource: string,
+  monthA?: Date | null,
+  monthB?: Date | null
+) {
+  const now = new Date();
+  const a = startOfMonth(monthA ?? now);
+  const b = startOfMonth(monthB ?? subMonths(a, 1));
+
+  const inProgress = isSameMonth(a, now) || isSameMonth(b, now);
+  const cutoffDay = inProgress ? now.getDate() : null;
+
+  // End of the compared window: the cutoff day (clamped to a shorter month,
+  // e.g. 31 -> 30) or the whole month.
+  const windowEnd = (month: Date) =>
+    cutoffDay === null
+      ? endOfMonth(month)
+      : endOfDay(new Date(month.getFullYear(), month.getMonth(), Math.min(cutoffDay, getDaysInMonth(month))));
 
   const sumBetween = (gte: Date, lte: Date) =>
     prisma.consumption
       .aggregate({ where: { category: resource, date: { gte, lte } }, _sum: { consumption: true } })
       .then((agg) => agg._sum.consumption || 0);
 
-  const [current, previousToDate, previousFull] = await Promise.all([
-    sumBetween(currentStart, currentEnd),
-    sumBetween(previousStart, previousToDateEnd),
-    sumBetween(previousStart, previousFullEnd),
+  const [valueA, valueB, fullA, fullB] = await Promise.all([
+    sumBetween(a, windowEnd(a)),
+    sumBetween(b, windowEnd(b)),
+    sumBetween(a, endOfMonth(a)),
+    sumBetween(b, endOfMonth(b)),
   ]);
 
-  const delta = current - previousToDate;
-  // Nothing to compare against: report no percentage rather than a fake +100%.
-  const percentChange = previousToDate > 0 ? (delta / previousToDate) * 100 : null;
+  const delta = valueA - valueB;
+  // Nothing to compare against: no percentage rather than a fake +100%.
+  const percentChange = valueB > 0 ? (delta / valueB) * 100 : null;
+  const r2 = (n: number) => parseFloat(n.toFixed(2));
 
   return {
-    current: parseFloat(current.toFixed(2)),
-    previousToDate: parseFloat(previousToDate.toFixed(2)),
-    previousFull: parseFloat(previousFull.toFixed(2)),
-    delta: parseFloat(delta.toFixed(2)),
-    percentChange: percentChange === null ? null : parseFloat(percentChange.toFixed(2)),
+    monthA: format(a, "yyyy-MM"),
+    monthB: format(b, "yyyy-MM"),
+    labelA: format(a, "MMMM yyyy"),
+    labelB: format(b, "MMMM yyyy"),
+    cutoffDay,
+    valueA: r2(valueA),
+    valueB: r2(valueB),
+    fullA: r2(fullA),
+    fullB: r2(fullB),
+    delta: r2(delta),
+    percentChange: percentChange === null ? null : r2(percentChange),
     trend: delta > 0 ? "INCREASE" : delta < 0 ? "DECREASE" : "FLAT",
-    dayOfMonth: now.getDate(),
-    currentLabel: format(currentStart, "MMMM yyyy"),
-    previousLabel: format(previousStart, "MMMM yyyy"),
   };
 }
 
@@ -220,6 +230,21 @@ export async function getChartData(
   let totalConsumptionInPeriod = 0;
   let bucketsWithDataCount = 0;
 
+  // Daily target, scaled to the bucket: a week bar is compared with
+  // target x the days of that week that are inside the period and not in the
+  // future (a week in progress on Wednesday is held to 3 days, not 7).
+  const dailyTarget = dailyTargetFor(resource);
+  const targetHorizon = minDate([endDate, todayEnd]);
+  const bucketTarget = (bucketDate: Date): number | null => {
+    if (aggregation === "DAY") return dailyTarget;
+    const bucketStart = aggregation === "WEEK" ? startOfWeek(bucketDate, { weekStartsOn: 1 }) : startOfMonth(bucketDate);
+    const bucketEnd = aggregation === "WEEK" ? endOfWeek(bucketDate, { weekStartsOn: 1 }) : endOfMonth(bucketDate);
+    const from = maxDate([bucketStart, startDate]);
+    const to = minDate([bucketEnd, targetHorizon]);
+    if (from > to) return null; // entirely in the future: no target line
+    return dailyTarget * eachDayOfInterval({ start: from, end: to }).length;
+  };
+
   const chartData = interval.map(bucketDate => {
     let bucketCons = consumptions.filter(c => {
         if (aggregation === "DAY") return isSameDay(c.date, bucketDate);
@@ -257,7 +282,11 @@ export async function getChartData(
         bucketsWithDataCount++;
     }
 
+    const target = bucketTarget(bucketDate);
+
     return {
+      target,
+      overTarget: target !== null && target > 0 && bucketConsump > target,
       name: aggregation === "DAY" ? format(bucketDate, "EEE dd") :
             aggregation === "WEEK" ? `W${format(bucketDate, "ww")}` :
             format(bucketDate, "MMM"),
@@ -271,16 +300,24 @@ export async function getChartData(
     };
   });
 
-  const referenceAverage =
-    FIXED_REFERENCE_AVERAGE[resource] ??
-    (bucketsWithDataCount > 0 ? totalConsumptionInPeriod / bucketsWithDataCount : 0);
+  const referenceAverage = bucketsWithDataCount > 0 ? totalConsumptionInPeriod / bucketsWithDataCount : 0;
+
+  // How many days of the period went over the daily target (from the daily
+  // rows, whatever the chart aggregation).
+  const perDay = new Map<string, number>();
+  for (const c of consumptions) {
+    const key = format(c.date, "yyyy-MM-dd");
+    perDay.set(key, (perDay.get(key) || 0) + c.consumption);
+  }
+  const daysOverTarget = dailyTarget > 0 ? Array.from(perDay.values()).filter((v) => v > dailyTarget).length : 0;
   const ieCount = events.filter(e => e.eventType.type === 'INCREASE').length;
   const deCount = events.filter(e => e.eventType.type === 'DECREASE').length;
 
   return {
     chartData,
     referenceAverage: parseFloat(referenceAverage.toFixed(2)),
-    eventSummary: { ie: ieCount, de: deCount }
+    eventSummary: { ie: ieCount, de: deCount },
+    targetSummary: { dailyTarget, daysOverTarget, daysWithData: perDay.size }
   };
 }
 
